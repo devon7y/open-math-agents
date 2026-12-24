@@ -1,0 +1,24 @@
+{
+ "direction": "above",
+ "id": "ball-packing-average-coordination-above-12-6129",
+ "limits": {
+  "cpu_seconds": 240,
+  "max_balls": 60000,
+  "max_bytes": 2097152,
+  "max_degree": 8,
+  "max_denominator_bits": 256,
+  "max_digits": 40,
+  "max_exact_pairs": 1000000,
+  "max_line": 4096,
+  "max_lines": 200000,
+  "max_slow_work": 16000000,
+  "memory_mb": 2048
+ },
+ "measure": "2E/n: twice the number of touching pairs, divided by the number of balls",
+ "not_checked": "upper bounds for the average (the other side of the gap) are not checked here",
+ "program": "ball_packing",
+ "record_denominator": 607,
+ "record_numerator": 7656,
+ "statement_sha256": "346e0c676b70597090aea6beb985fa1f614cd9bec2626ca050029076151e276a",
+ "title": "Pack spheres of any sizes with more than 12.6129 contacts per sphere on average"
+}

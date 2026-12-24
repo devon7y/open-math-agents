@@ -1,0 +1,6 @@
+{
+ "problem": "ball-packing-average-coordination-above-12-6129",
+ "value": 1002,
+ "by": "devon7y",
+ "notes": "value = 607*2E - 7656*n, as printed by tools/chemistry/ball_packing.py: n = 25599 balls, E = 161439 touching pairs, 2E/n = 107626/8533 = 12.612914... Paper with larger examples (up to 1264442/100221 = 12.616537...): doi:10.5281/zenodo.25600810."
+}
