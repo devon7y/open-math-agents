@@ -12,14 +12,21 @@ record of ours gives the value to beat and the limits, and one line of JSON is p
      "value": 1002, "balls": 25599, "contacts": 161439, "average": "107626/8533", "record": "7656/607",
      "direction": "above", "pairs": 327641601, "exact_sign_calls": 25599, "filter_bits": 36, "filter_shift": 0,
      "arithmetic": "64-bit integers (numpy) and exact rationals",
-     "file_sha256": "...", "checker": "ball_packing", "checker_version": "1"}
+     "file_sha256": "...", "checker": "ball_packing", "checker_version": "2"}
 
 - `verdict` is `accepted` (a valid packing, strictly above the record) or `refused`, with the `reason`: a rule that
   is broken (with `step` 1, 2 or 3 and a `ball` or `pair` that fails, numbered from 0; for step 3 it is a failing
   pair, not always the first one), or "no improvement" for a valid packing that only equals or trails the record.
   `value` is the integer `2*E*607 - n*7656` (for the record 7656/607): positive exactly when the packing is above
   the record. `average` is 2E/n in lowest terms.
-- Exit status: 0 accepted, 1 refused, 2 our own error (a broken record, a missing numpy for a large file, or a bug).
+- A refused verdict also has `refusal`, the kind of refusal: `limit` (a limit of the checker was reached, see the
+  limits below), `format` (the file is not in the required format), `geometry` (the file is well formed but is not
+  a packing as required: no single root in the interval, a vector that is not a unit vector, a negative v5 + w5, two
+  overlapping balls, a repeated ball, fewer than 3 balls) or `value` (a valid packing that is not above the record).
+  **Only `geometry` and `value` are statements about the submitted packing**; a runner should report `limit` as the
+  checker's limit and not as a fault of the packing. The exit status is 1 for all four kinds.
+- Exit status: 0 accepted, 1 refused, 2 our own error (a broken record, a missing numpy for a large file, limits that
+  cannot be set on Linux, or a bug). Accepted and error verdicts have no `refusal`.
 - Python 3.10 or later. numpy is used when it is installed, and is needed for large files (more than about 1400
   balls for a field of degree 4).
 
@@ -77,7 +84,10 @@ There is no floating-point number in the program.
 
 ## Limits (in the record, `limits`)
 
-Every limit that is hit gives a clean `refused` with the limit named:
+Every limit that is hit gives a clean `refused` with the limit named and `refusal` `limit` (without numpy, a file too
+large for the first way gives `error` instead, as the exit status says). Such a refusal says nothing about the
+packing (multiplying the polynomial of the answer in `evidence/` by x - 10^9 leaves alpha and the packing as they
+are, and is refused by the limit on the numbers below); only `geometry` and `value` are statements about it:
 
 - the file: a regular file of at most 2 MiB, lines of at most 4096 characters, at most 200,000 data lines;
 - at most 60,000 balls, degree of f at most 8, integers of at most 40 digits, a least common denominator of all
@@ -91,12 +101,22 @@ Every limit that is hit gives a clean `refused` with the limit named:
   reason gives the size of the bound. **Advice to contributors:** write the field with a generator whose polynomial
   has small coefficients (the answer in `evidence/` uses 2 cos(pi/10), with integer coordinates below 5000), and
   move the packing so that its numbers are small;
-- at most 1,000,000 pairs may need the exact routine in the 64-bit way (`max_exact_pairs`);
+- at most 1,000,000 pairs may need the exact routine in the 64-bit way (`max_exact_pairs`); when the 64-bit step has
+  already proven two balls to overlap, that overlap is the verdict (`geometry`) instead of this limit;
 - CPU time 240 s, wall time twice that plus 5 s, and 2048 MB of address space on top of what the interpreter and
-  numpy occupy when the check starts (numpy needs more than the standard-library checkers).
+  numpy occupy when the check starts (numpy needs more than the standard-library checkers). The hard limits are 5 s
+  and 256 MB above these; after a memory error the soft limit is raised to the hard limit to write the verdict. A
+  runner may start the program with limits of its own: they are never raised (except the soft address-space limit
+  after a memory error, as just said), and a tighter one is kept (the reason of a time or memory refusal then gives
+  the limit in force). The soft CPU limit is kept at least 1 s below a hard one of 2 s or more, because Linux kills at the hard
+  limit without first sending the signal of the soft limit, which the verdict needs: an inherited (200, 200) s
+  becomes (199, 200). On Linux a limit that is still above ours after it is set, or an address space in use that
+  cannot be read from `/proc/self/statm`, is a set-up error (`error`, exit 2); on other systems the program runs with
+  what it got (macOS does not let the address space be limited).
 
 The answer in `evidence/` (25,599 balls, 1.4 MB) takes 5 s and 190 MB on a laptop, and 11 s of user CPU time (18 to
-42 s of wall time) and 125 MB on a shared Linux login node (Python 3.10, numpy 2.2).
+42 s of wall time) and 125 MB on a shared Linux login node (Python 3.10, numpy 2.2; measured with version 1, whose
+arithmetic version 2 keeps).
 
 ## For the maintainer: switching it on, the record, and a remark on the problem
 
@@ -118,17 +138,27 @@ chain of such answers; the statement could also ask for a fixed larger value.
 
 ## Tests
 
-    python3 -I tests/test_chemistry_ball_packing.py        105 checks, about 15 s with numpy (98 and 3 s without)
+    python3 -I tests/test_chemistry_ball_packing.py
 
-(104 where the address-space limit cannot be set, as on macOS. Run here on macOS with Python 3.12 and numpy 2.5, and
-on Linux with Python 3.10 and numpy 2.2.) The 16-cell (8 balls, 24 touching pairs) and the
-600-cell (120 balls, 720 pairs), also against moved records (accepted; a tie is refused); non-monic, non-squarefree
-and reducible polynomials, with coordinates that are nonzero polynomials vanishing at alpha; a rational alpha, at an
-end of the interval or found by bisection; intervals with no root or two roots; the conjugate root; other
-generators of the same field; one coefficient changed, a ball repeated, enlarged or shrunk; balls with negative
-fifth coordinate; gaps and overlaps of 2^-13 to 2^-101, with and without a reducible polynomial; numbers too large
-for 64 bits; 33 malformed files; every limit of the record, time and memory included; a directory, a missing file,
-a record for another program or with a fraction that is not two integers; and the answer of `evidence/` with one digit changed and with one ball left out.
+(128 with numpy and 119 without where the address-space limit cannot be set, as on macOS; the checks of that limit
+then print "skip"; on Linux a few more checks run. Version 2 was run on macOS only, with Python 3.12 and numpy 2.5
+and with Python 3.15 without numpy, before it was pushed: the repository's test jobs are its first run on Linux.
+Version 1 was also run on Linux with Python 3.10 and numpy 2.2.) Every refusal is checked for its kind as well as its
+reason. The 16-cell (8 balls, 24 touching pairs) and the 600-cell (120 balls, 720 pairs), also against moved records
+(accepted; a tie is refused); non-monic, non-squarefree and reducible polynomials, with coordinates that are nonzero
+polynomials vanishing at alpha; a rational alpha, at an end of the interval or found by bisection; intervals with no
+root or two roots; the conjugate root; other generators of the same field; one coefficient changed, a ball repeated,
+enlarged or shrunk; balls with negative fifth coordinate; gaps and overlaps of 2^-13 to 2^-101, with and without a
+reducible polynomial; numbers too large for 64 bits; a polynomial multiplied by x - 10^9 (decided as before when the
+file is small, refused at the limit on the numbers otherwise); 37 malformed files; every limit of the record, time
+and memory included, and an overlap already proven when the limit of pairs for the exact routine is passed; a
+directory, a missing file, a record for another program or with a fraction that is not two integers; and the answer
+of `evidence/` with one digit changed, with one ball left out, with its polynomial multiplied by x - 10^9, and under
+an inherited CPU limit of (2, 2) s. In a fresh interpreter: the set-up of the limits under limits inherited from a
+runner (CPU (242, 242), (100, 300), none, (200, 200) and (240, 240), and the same for the address space on Linux),
+the limits in force when the file is read, a platform that ignores `setrlimit` or has no `/proc` (a set-up error on
+Linux), a memory error, the bound of `precision()` on the reviewer's example and on 6000 random blocks, and the
+bounds of alpha^k 2^K that it assumes.
 
 Two other programs, in C and C++ with GMP, written independently of each other, accept the answer of `evidence/`
 with the same n and E. They are in the archive of doi:10.5281/zenodo.25600810, with 171 test files whose answers are
@@ -136,3 +166,14 @@ known. With its limits on the size of numbers, on the degree and on the work of 
 program gives the expected verdict on 158 of them
 (the same n and E, or a refusal at the same step) and refuses the other 13 for their syntax or size (numbers of more
 than 4000 digits, bytes that are not ASCII, a `+` sign, n = 0).
+
+## Changes after review
+
+Version 2 takes up the review by S-Cassini-5895. The CPU and memory limits are now set without raising a limit
+inherited from the runner, which had made the whole request fail and left the runner's looser soft limit in force,
+and on Linux a limit that cannot be enforced is a set-up error. Every refusal now says in `refusal` whether a limit of
+the checker, the format, the geometry or the value is the cause, the docstring of `precision()` states the bound that
+the code guarantees in each of its two cases. Three small behaviours came with it: when the budget for exact work is
+passed and an overlap has already been proven, the overlap is the verdict; the soft CPU limit is kept 1 s below a
+hard limit of 2 s or more; and trailing zero coefficients of `poly` are a format error before the degree limit is
+applied. No arithmetic or bound has changed, and no file is accepted that was refused before, or the reverse.

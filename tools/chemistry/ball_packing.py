@@ -4,7 +4,11 @@
 
 Prints exactly one line of JSON, the verdict, in the form used by the computer-science checkers (tools/cs/_common.py):
     {"problem": ..., "verdict": "accepted" | "refused", "reason": ..., "value": ..., "balls": n, "contacts": E, ...}
-Exit status: 0 accepted, 1 refused, 2 the record (ours) is unusable or the checker itself failed.
+A refusal also says what kind of refusal it is, in "refusal": "limit" (a limit of this checker was reached, which
+says nothing about the packing), "format" (the file is not in the required format), "geometry" (the file is well
+formed but does not describe a packing as required) or "value" (a packing whose value is not above the record).
+Exit status: 0 accepted, 1 refused, 2 the record (ours) is unusable, the limits cannot be set (Linux), or the checker
+itself failed.
 
 The answer file is only read, never run. It must be a regular file of printable ASCII (space, tab, LF; CRLF is read
 as LF); lines starting with '#' and empty lines are ignored. Its data lines are
@@ -66,16 +70,29 @@ except ImportError:
     np = None
 
 PROGRAM = "ball_packing"
-VERSION = "1"
+VERSION = "2"
 INT64_SAFE = 1 << 62                     # every 64-bit intermediate value is proved to stay below this
 MAX_BISECTIONS = 100000
+# On Linux both limits can be set, so a limit that is not in force after we set it is a fault of the runner and the
+# run ends as an error. Elsewhere the program runs with what it got (macOS does not let the address space be limited).
+STRICT_LIMITS = sys.platform.startswith("linux")
+REFUSALS = ("limit", "format", "geometry", "value")
 
 
 class Refuse(Exception):
-    """The answer is refused; `reason` says why, `details` are added to the verdict."""
+    """The answer is refused. `kind` is the field "refusal" of the verdict:
+      "limit"     a limit of this checker was reached (size, digits, degree, time, memory, the budgets for exact
+                  work, ...): this says nothing about the packing;
+      "format"    the file is not in the required format;
+      "geometry"  the file is well formed but does not describe a packing as required (steps 1 to 3, n < 3);
+      "value"     a valid packing whose value is not above the record (returned by check(), never raised).
+    `reason` says why, `details` are added to the verdict."""
 
-    def __init__(self, reason, **details):
+    def __init__(self, kind, reason, **details):
+        if kind not in REFUSALS:                 # a bug of ours; it ends as a checker error, never as a refusal
+            raise ValueError("unknown kind of refusal %r" % (kind,))
         super().__init__(reason)
+        self.kind = kind
         self.reason = reason
         self.details = details
 
@@ -104,14 +121,14 @@ def read_lines(path, max_bytes, max_line, max_lines):
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
         fd = os.open(path, flags)
-    except OSError as e:
-        raise Refuse("the answer file cannot be opened (missing, a link, or not readable): %s" % e.strerror)
+    except OSError as e:                         # (the answer must be a readable regular file, not a link)
+        raise Refuse("format", "the answer file cannot be opened (missing, a link, or not readable): %s" % e.strerror)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
-            raise Refuse("the answer is not a regular file")
+            raise Refuse("format", "the answer is not a regular file")
         if st.st_size > max_bytes:
-            raise Refuse("file too large: %d bytes, limit %d" % (st.st_size, max_bytes))
+            raise Refuse("limit", "file too large: %d bytes, limit %d" % (st.st_size, max_bytes))
         chunks, total = [], 0
         while total <= max_bytes:
             b = os.read(fd, min(1 << 20, max_bytes + 1 - total))
@@ -124,26 +141,27 @@ def read_lines(path, max_bytes, max_line, max_lines):
     data = b"".join(chunks)
     digest = hashlib.sha256(data).hexdigest()
     if len(data) > max_bytes:
-        raise Refuse("file too large: more than %d bytes" % max_bytes)
+        raise Refuse("limit", "file too large: more than %d bytes" % max_bytes)
     if not data.strip():
-        raise Refuse("empty file")
+        raise Refuse("format", "empty file")
     data = data.replace(b"\r\n", b"\n")
     bad = data.translate(None, bytes(range(0x20, 0x7F)) + b"\n\t")
     if bad:
         off = data.index(bad[:1])
-        raise Refuse("byte 0x%02x at offset %d: only printable ASCII, tab and line feed are allowed" % (bad[0], off))
+        raise Refuse("format", "byte 0x%02x at offset %d: only printable ASCII, tab and line feed are allowed"
+                     % (bad[0], off))
     out = []
     for no, line in enumerate(data.decode("ascii").split("\n"), 1):
         if len(line) > max_line:
-            raise Refuse("line %d is longer than %d characters" % (no, max_line))
+            raise Refuse("limit", "line %d is longer than %d characters" % (no, max_line))
         line = line.strip(" \t")
         if not line or line.startswith("#"):
             continue
         out.append((no, line))
         if len(out) > max_lines:
-            raise Refuse("more than %d lines" % max_lines)
+            raise Refuse("limit", "more than %d lines" % max_lines)
     if not out:
-        raise Refuse("no data line in the file")
+        raise Refuse("format", "no data line in the file")
     return out, digest
 
 
@@ -151,9 +169,12 @@ def parse_int(tok, no, what, max_digits):
     """A plain decimal integer: optional '-', no '+', no leading zeros, no '-0', at most max_digits digits."""
     neg = tok.startswith("-")
     digits = tok[1:] if neg else tok
-    if not digits or len(digits) > max_digits or not (digits.isascii() and digits.isdigit()) \
+    if not digits or not (digits.isascii() and digits.isdigit()) \
             or (len(digits) > 1 and digits[0] == "0") or (neg and digits == "0"):
-        raise Refuse("line %d: %s %s is not a plain integer of at most %d digits" % (no, what, short(tok), max_digits))
+        raise Refuse("format", "line %d: %s %s is not a plain integer" % (no, what, short(tok)))
+    if len(digits) > max_digits:                 # a well-formed integer, longer than our limit
+        raise Refuse("limit", "line %d: %s %s has %d digits, at most %d digits are allowed"
+                     % (no, what, short(tok), len(digits), max_digits))
     return int(tok)
 
 
@@ -163,10 +184,10 @@ def parse_rat(tok, no, what, max_digits):
         p, _, q = tok.partition("/")
         num = parse_int(p, no, what, max_digits)
         if q.startswith("-"):
-            raise Refuse("line %d: %s %s: a denominator is written without sign" % (no, what, short(tok)))
+            raise Refuse("format", "line %d: %s %s: a denominator is written without sign" % (no, what, short(tok)))
         den = parse_int(q, no, what, max_digits)
         if den == 0:
-            raise Refuse("line %d: %s %s has denominator 0" % (no, what, short(tok)))
+            raise Refuse("format", "line %d: %s %s has denominator 0" % (no, what, short(tok)))
         return num, den
     return parse_int(tok, no, what, max_digits), 1
 
@@ -177,44 +198,46 @@ def read_packing(lines, lim):
     no, line = lines[0]
     t = line.split()
     if t[0] != "poly" or len(t) < 3:
-        raise Refuse("line %d: the first data line must be 'poly c0 c1 ... cd' with d >= 1" % no)
+        raise Refuse("format", "line %d: the first data line must be 'poly c0 c1 ... cd' with d >= 1" % no)
     f = [parse_int(x, no, "coefficient", digits) for x in t[1:]]
     d = len(f) - 1
+    if f[-1] == 0:                               # (before the degree: trailing zeros do not make a degree)
+        raise Refuse("format", "line %d: the leading coefficient (the last one) is 0" % no)
     if d > int(lim["max_degree"]):
-        raise Refuse("line %d: degree %d, the limit is %d" % (no, d, int(lim["max_degree"])))
-    if f[-1] == 0:
-        raise Refuse("line %d: the leading coefficient (the last one) is 0" % no)
+        raise Refuse("limit", "line %d: degree %d, the limit is %d" % (no, d, int(lim["max_degree"])))
     if len(lines) < 3:
-        raise Refuse("the file must have the lines 'poly', 'interval' and 'n'")
+        raise Refuse("format", "the file must have the lines 'poly', 'interval' and 'n'")
     no, line = lines[1]
     t = line.split()
     if t[0] != "interval" or len(t) != 3:
-        raise Refuse("line %d: the second data line must be 'interval lo hi'" % no)
+        raise Refuse("format", "line %d: the second data line must be 'interval lo hi'" % no)
     lo = Fraction(*parse_rat(t[1], no, "end point", digits))
     hi = Fraction(*parse_rat(t[2], no, "end point", digits))
     if not lo < hi:
-        raise Refuse("line %d: the interval must have lo < hi" % no)
+        raise Refuse("format", "line %d: the interval must have lo < hi" % no)
     no, line = lines[2]
     t = line.split()
     if t[0] != "n" or len(t) != 2:
-        raise Refuse("line %d: the third data line must be 'n N'" % no)
+        raise Refuse("format", "line %d: the third data line must be 'n N'" % no)
     n = parse_int(t[1], no, "number of balls", 9)
     if n < 1 or n > int(lim["max_balls"]):
-        raise Refuse("line %d: %d balls; between 1 and %d are allowed" % (no, n, int(lim["max_balls"])))
+        # more than the limit: ours; 0: too few balls for a packing (as 1 or 2 at step 4); negative: not a count
+        kind = "limit" if n > 0 else "geometry" if n == 0 else "format"
+        raise Refuse(kind, "line %d: %d balls; between 1 and %d are allowed" % (no, n, int(lim["max_balls"])))
     if len(lines) - 3 != n:
-        raise Refuse("the file announces %d balls and has %d ball lines" % (n, len(lines) - 3))
+        raise Refuse("format", "the file announces %d balls and has %d ball lines" % (n, len(lines) - 3))
     raw = []
     D = 1
     dbits = int(lim.get("max_denominator_bits", 256))
     for no, line in lines[3:]:
         t = line.split()
         if len(t) != 5:
-            raise Refuse("line %d: a ball is five coordinates separated by blanks, found %d" % (no, len(t)))
+            raise Refuse("format", "line %d: a ball is five coordinates separated by blanks, found %d" % (no, len(t)))
         ball = []
         for c in t:
             parts = c.split(",")
             if len(parts) > d:
-                raise Refuse("line %d: coordinate %s has more than %d coefficients" % (no, short(c), d))
+                raise Refuse("format", "line %d: coordinate %s has more than %d coefficients" % (no, short(c), d))
             co = []
             for x in parts:
                 num, den = parse_rat(x, no, "coefficient", digits)
@@ -224,8 +247,8 @@ def read_packing(lines, lim):
                     if D % den:
                         D = D // gcd(D, den) * den
                         if D.bit_length() > dbits:
-                            raise Refuse("line %d: the least common denominator of the coordinates has more than "
-                                         "%d bits" % (no, dbits))
+                            raise Refuse("limit", "line %d: the least common denominator of the coordinates has "
+                                         "more than %d bits" % (no, dbits))
                 co.append((num, den))
             ball.append(co)
         raw.append(ball)
@@ -309,8 +332,8 @@ class Alpha:
                 ends.append(e)
                 g = p_divmod(g, [-e, Fraction(1)])[0]
         inner = roots_between(g, lo, hi) if len(g) > 1 else 0
-        if len(ends) + inner != 1:
-            raise Refuse("the interval contains %d real roots of the polynomial; exactly one is required"
+        if len(ends) + inner != 1:               # (well formed, but the numbers do not define alpha: step 1)
+            raise Refuse("geometry", "the interval contains %d real roots of the polynomial; exactly one is required"
                          % (len(ends) + inner), step=1)
         self.version = 0
         self.rational = None
@@ -507,7 +530,8 @@ def check(rec, lines):
     def too_large():
         if np is None:
             return Unusable("numpy is needed for a file of %d balls" % n)
-        return Refuse("numbers too large for a file of %d balls: the bound for the coefficients of <v,w> + 1 has %d "
+        return Refuse("limit",                   # the cap on the numbers for the 64-bit way: not a geometric failure
+                      "numbers too large for a file of %d balls: the bound for the coefficients of <v,w> + 1 has %d "
                       "bits, and a file of this size is checked only when it is below 2^62. Write the number field "
                       "with a generator whose polynomial has small coefficients, and the coordinates with small "
                       "numerators and denominators" % (n, T.maxC.bit_length()),
@@ -520,7 +544,7 @@ def check(rec, lines):
     for i in range(n):
         c = T.inner(i, i, -1)
         if any(c) and exact_sign(c) != 0:
-            raise Refuse("ball %d (line %d): <v,v> is not 1" % (i, lines[3 + i][0]), step=2, ball=i)
+            raise Refuse("geometry", "ball %d (line %d): <v,v> is not 1" % (i, lines[3 + i][0]), step=2, ball=i)
         if T.version != alpha.version:
             T = Tables(alpha, balls, D0, d)
 
@@ -529,12 +553,14 @@ def check(rec, lines):
     if T.version != alpha.version:
         T = Tables(alpha, balls, D0, d)
     if len(negative) >= 2:
-        raise Refuse("balls %d and %d: v5 + w5 < 0" % (negative[0], negative[1]), step=3, pair=negative[:2])
+        raise Refuse("geometry", "balls %d and %d: v5 + w5 < 0" % (negative[0], negative[1]), step=3,
+                     pair=negative[:2])
     if negative:
         i = negative[0]
         for j in range(n):
             if j != i and exact_sign([x + y for x, y in zip(T.Z[i][4], T.Z[j][4])]) < 0:
-                raise Refuse("balls %d and %d: v5 + w5 < 0" % (min(i, j), max(i, j)), step=3, pair=[min(i, j), max(i, j)])
+                raise Refuse("geometry", "balls %d and %d: v5 + w5 < 0" % (min(i, j), max(i, j)), step=3,
+                             pair=[min(i, j), max(i, j)])
         if T.version != alpha.version:
             T = Tables(alpha, balls, D0, d)
 
@@ -563,7 +589,7 @@ def check(rec, lines):
                 else:
                     e += 1
         if bad is not None:
-            raise Refuse("balls %d and %d overlap: <v,w> > -1" % bad, step=3, pair=list(bad))
+            raise Refuse("geometry", "balls %d and %d overlap: <v,w> > -1" % bad, step=3, pair=list(bad))
         E += e
         i0 = i1
 
@@ -574,14 +600,14 @@ def check(rec, lines):
                "arithmetic": "64-bit integers (numpy) and exact rationals" if used_fast else "exact rationals"}
     if used_fast and budget["bits"] is not None:
         details["filter_bits"], details["filter_shift"] = budget["bits"], budget["shift"]
-    if n < 3:
-        return {"value": value, "improved": False, "details": details,
+    if n < 3:                                    # (the balls could cover S^3: not a packing as required)
+        return {"value": value, "improved": False, "refusal": "geometry", "details": details,
                 "reason": "a packing, but with fewer than 3 balls (%d balls, %d touching pairs)" % (n, E)}
     if value > 0:
         return {"value": value, "improved": True, "details": details,
                 "reason": "valid packing of %d balls with %d touching pairs; 2E/n = %d/%d is above %d/%d"
                           % (n, E, avg.numerator, avg.denominator, num, den)}
-    return {"value": value, "improved": False, "details": details,
+    return {"value": value, "improved": False, "refusal": "value", "details": details,
             "reason": "no improvement: valid packing of %d balls with %d touching pairs, but 2E/n = %d/%d is not "
                       "above %d/%d" % (n, E, avg.numerator, avg.denominator, num, den)}
 
@@ -611,9 +637,18 @@ class FastTables:
         self.rows = max(1, min(4096, (1 << 20) // n))                  # about 2^20 pairs at a time
 
     def precision(self, cmax):
-        """(K, sh) for the sign step of a block whose coefficients satisfy |C[k]| <= cmax[k]. The step uses integers
-        L[k] <= alpha^k 2^K <= U[k] (so |L[k]|, |U[k]| <= amax[k] 2^K) and the coefficients divided by 2^sh, rounded
-        down and up; (K, sh) is chosen so that  sum_k ((cmax[k] >> sh) + 1) amax[k] 2^K  <= 2^61."""
+        """(K, sh) for the sign step of a block whose coefficients satisfy |C[k]| <= cmax[k], or None when alpha is
+        too large for a 64-bit sign step (the sum of amax[k] over the k with cmax[k] != 0 is above 2^61). The step
+        uses integers L[k] <= alpha^k 2^K <= U[k], so |L[k]|, |U[k]| <= amax[k] 2^K, and adds products of these
+        with the coefficients over k. With every sum below taken over the k with cmax[k] != 0:
+          - sh = 0: the coefficients are used exactly, and  sum_k cmax[k] amax[k] 2^K <= 2^61,  with K the largest
+            such K up to 60;
+          - sh >= 1, only when even K = 0 breaks the bound above: K = 0, the coefficients are divided by 2^sh and
+            rounded down and up (each of these is at most (cmax[k] >> sh) + 1 in absolute value), and
+            sum_k ((cmax[k] >> sh) + 1) amax[k] <= 2^61,  with sh the smallest such shift.
+        Either way every product and every partial sum of the products in block() stays at most 2^61 =
+        INT64_SAFE / 2 in absolute value. (With sh = 0 the second sum is not bounded by 2^61: for cmax = [2] and
+        amax = [2] the result is K = 59, and 3 * 2 * 2^59 > 2^61 while 2 * 2 * 2^59 = 2^61.)"""
         amax = [a for c, a in zip(cmax, self.amax) if c]          # (a coefficient that is 0 in the block is left out)
         cmax = [c for c in cmax if c]
         if sum(amax) > INT64_SAFE >> 1:
@@ -628,7 +663,9 @@ class FastTables:
         return 0, sh
 
     def block(self, i0, n, exact_sign, budget):
-        """Rows i0 <= i < i1 against the columns j > i. Returns (i1, touching pairs, first overlapping pair or None)."""
+        """Rows i0 <= i < i1 against the columns j > i. Returns (i1, touching pairs, an overlapping pair or None):
+        the first overlapping pair, or, when the budget for exact work would be passed, the first one that the 64-bit
+        step has proven."""
         T, dm = self.T, self.T.dm
         i1 = min(n - 1, i0 + self.rows)
         C = []
@@ -687,8 +724,11 @@ class FastTables:
             before = (rows < bad[0] - i0) | ((rows == bad[0] - i0) & (cols < bad[1] - i0 - 1))
             rows, cols = rows[before], cols[before]
         budget["left"] -= len(rows)
-        if budget["left"] < 0:
-            raise Refuse("too many pairs are not decided by the 64-bit bounds and need the exact routine (the limit "
+        if budget["left"] < 0:                   # our budget for exact work: says nothing about the packing
+            if bad is not None:                  # but an overlap is already proven: that is the verdict
+                return i1, e, bad
+            raise Refuse("limit",
+                         "too many pairs are not decided by the 64-bit bounds and need the exact routine (the limit "
                          "was passed in the rows %d to %d): the integers of the file are too large for its number of "
                          "balls. Write the number field with a generator whose polynomial has small coefficients"
                          % (i0, i1 - 1))
@@ -703,12 +743,60 @@ class FastTables:
 
 
 def address_space():
-    """Bytes of address space in use now (Linux), or 0 where this cannot be read."""
+    """Bytes of address space in use now (Linux), or None where this cannot be read."""
     try:
         with open("/proc/self/statm") as fh:
             return int(fh.read().split()[0]) * os.sysconf("SC_PAGE_SIZE")
     except (OSError, ValueError, IndexError):
-        return 0
+        return None
+
+
+def _limit(x):
+    """A value of getrlimit as a number, or None for no limit: RLIM_INFINITY, or a negative number, which is how
+    Python before 3.14 shows a limit of 2^63 or more on Linux."""
+    return None if x == resource.RLIM_INFINITY or x < 0 else x
+
+
+def _tighter(x, y):
+    """The tighter of two limits, None meaning no limit."""
+    return y if x is None else x if y is None else min(x, y)
+
+
+def lower_limit(what, soft, hard):
+    """Lower the resource limit `what` to at most (soft, hard). Returns the soft limit in force afterwards, as
+    getrlimit reads it (None for no limit, or when it cannot be read).
+
+    A runner may start us with limits of its own. We may lower a hard limit but not raise it, so asking for (240, 245)
+    under an inherited (242, 242) would fail as a whole and leave the soft limit at 242. So the inherited limits are
+    never raised, and an inherited soft limit that is tighter than ours is kept:
+        new hard = min(hard, inherited hard),   new soft = min(soft, inherited soft, new hard),
+    and for the CPU time new soft <= new hard - 1 when the new hard limit is at least 2 s: Linux kills at the hard
+    limit without first sending the signal of the soft limit (SIGXCPU), which the verdict needs, so an inherited
+    (200, 200) becomes (199, 200), while (1, 1) is kept so that set-up itself is not interrupted. This is a request
+    that lowers or keeps every value and is therefore allowed wherever the limit can be set at all."""
+    try:
+        old_soft, old_hard = (_limit(x) for x in resource.getrlimit(what))
+        new_hard = _tighter(hard, old_hard)
+        new_soft = _tighter(_tighter(soft, old_soft), new_hard)
+        if what == resource.RLIMIT_CPU and new_hard is not None and new_hard >= 2:
+            new_soft = min(new_soft, new_hard - 1)
+        resource.setrlimit(what, (new_soft, new_hard))
+    except (ValueError, OSError):        # a limit that this platform does not let us set (macOS: the address space)
+        pass
+    try:
+        return _limit(resource.getrlimit(what)[0])
+    except (ValueError, OSError):
+        return None
+
+
+def enforce_limit(name, what, soft, hard, unit):
+    """lower_limit(what, soft, hard); with STRICT_LIMITS (Linux), a soft limit in force that is still above `soft`
+    is a set-up error: the runner's fault, never the contributor's, so the verdict is "error" (Unusable)."""
+    got = lower_limit(what, soft, hard)
+    if STRICT_LIMITS and (got is None or got > soft):
+        raise Unusable("set-up error: the %s limit cannot be enforced: asked for a soft limit of %d %s, the limit in "
+                       "force is %s" % (name, soft, unit, "none" if got is None else "%d %s" % (got, unit)))
+    return got
 
 
 def main():
@@ -728,15 +816,26 @@ def main():
         cpu, mem = int(lim["cpu_seconds"]), int(lim["memory_mb"])
         signal.signal(signal.SIGALRM, _on_timeout)
         signal.alarm(2 * cpu + 5)
+        cpu_now, mem_now = cpu, mem                # the limits in force, for the reasons below
         base = address_space()                     # the interpreter and numpy, before any work on the file
         if resource is not None:
             signal.signal(signal.SIGXCPU, _on_timeout)
-            for what, soft, hard in ((resource.RLIMIT_CPU, cpu, cpu + 5),
-                                     (resource.RLIMIT_AS, base + (mem << 20), base + ((mem + 256) << 20))):
-                try:
-                    resource.setrlimit(what, (soft, hard))
-                except (ValueError, OSError):      # a platform that does not let this limit be set (macOS: memory)
-                    pass
+            got = enforce_limit("CPU time", resource.RLIMIT_CPU, cpu, cpu + 5, "s")
+            if got is not None and got < cpu:      # the runner's tighter limit, kept
+                cpu_now = got
+            if base is None:
+                # The memory limit is counted from what the interpreter and numpy occupy at start-up. On Linux that
+                # is read from /proc; without it the runner is broken, and an absolute limit of `mem` MB would be
+                # tighter than documented by that amount and could refuse a valid file. Elsewhere (no /proc) the
+                # limit stays absolute, as before; macOS does not apply it at all.
+                if STRICT_LIMITS:
+                    raise Unusable("set-up error: the address space in use cannot be read (/proc/self/statm), so the "
+                                   "memory limit of %d MB on top of it cannot be set" % mem)
+                base = 0
+            got = enforce_limit("address-space", resource.RLIMIT_AS, base + (mem << 20), base + ((mem + 256) << 20),
+                                "bytes")
+            if got is not None and got < base + (mem << 20):
+                mem_now = max(0, got - base) >> 20
         try:
             lines, out["file_sha256"] = read_lines(sys.argv[2], int(lim["max_bytes"]), int(lim.get("max_line", 4096)),
                                                    int(lim.get("max_lines", 200000)))
@@ -748,24 +847,27 @@ def main():
             if res["improved"]:
                 out["verdict"], code = "accepted", 0
             else:
-                out["verdict"], code = "refused", 1
+                out["verdict"], out["refusal"], code = "refused", res["refusal"], 1
         except Refuse as e:
-            out["verdict"], code = "refused", 1
+            out["verdict"], out["refusal"], code = "refused", e.kind, 1
             out["reason"] = e.reason
             out.update(e.details)
         except _Timeout:
-            out["verdict"], code = "refused", 1
-            out["reason"] = "time limit (%d s of CPU, or %d s of wall time) reached" % (cpu, 2 * cpu + 5)
+            out["verdict"], out["refusal"], code = "refused", "limit", 1
+            out["reason"] = "time limit (%d s of CPU, or %d s of wall time) reached" % (cpu_now, 2 * cpu + 5)
         except MemoryError:
+            # Room for the verdict: the soft limit up to the hard limit in force, which is 256 MB above ours or the
+            # runner's tighter one. Whatever fails here, the verdict below is still written.
             if resource is not None:
                 try:
-                    resource.setrlimit(resource.RLIMIT_AS, (base + ((mem + 256) << 20),) * 2)
-                except (ValueError, OSError):
+                    hard = resource.getrlimit(resource.RLIMIT_AS)[1]
+                    resource.setrlimit(resource.RLIMIT_AS, (hard, hard))
+                except Exception:
                     pass
-            out["verdict"], code = "refused", 1
-            out["reason"] = "memory limit (%d MB) reached" % mem
+            out["verdict"], out["refusal"], code = "refused", "limit", 1
+            out["reason"] = "memory limit (%d MB) reached" % mem_now
         except RecursionError:
-            out["verdict"], code = "refused", 1
+            out["verdict"], out["refusal"], code = "refused", "limit", 1
             out["reason"] = "structure too deep"
     except SystemExit as e:
         out["verdict"], out["reason"], code = "error", str(e), 2
